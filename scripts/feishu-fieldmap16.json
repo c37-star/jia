@@ -1,0 +1,21 @@
+{
+  "note": "精简版16列字段映射（cn=飞书显示名, key=JSON键）。顺序即飞书列顺序。",
+  "fields": [
+    { "cn": "公司名称",     "key": "companyName" },
+    { "cn": "客户类型",     "key": "customerType" },
+    { "cn": "匹配度",       "key": "matchScore" },
+    { "cn": "国家",         "key": "country" },
+    { "cn": "城市",         "key": "city" },
+    { "cn": "公司规模",     "key": "companySize" },
+    { "cn": "联系人姓名",   "key": "contactName" },
+    { "cn": "联系人职务",   "key": "contactTitle" },
+    { "cn": "联系人邮箱",   "key": "email" },
+    { "cn": "WhatsApp",     "key": "whatsapp" },
+    { "cn": "主采设备类型", "key": "equipmentType" },
+    { "cn": "市场覆盖地区", "key": "marketCoverage" },
+    { "cn": "行业地位",     "key": "industryStanding" },
+    { "cn": "跟进状态",     "key": "followUpStatus" },
+    { "cn": "跟进次数",     "key": "followUpCount" },
+    { "cn": "发现日期",     "key": "foundDate" }
+  ]
+}

@@ -1,0 +1,20 @@
+# 操作系统 / IDE 垃圾文件
+Thumbs.db
+desktop.ini
+.DS_Store
+*.tmp
+*.log
+
+# Superpowers / SDD 运行时状态（本机临时，不进版本库）
+.sdd/
+
+# Node 依赖（如有）
+node_modules/
+
+# 数据交由 Google Drive 管理，不纳入 Git
+# （客户库/ 本就在本仓库之外，此处仅作提醒）
+
+# 含飞书 app_secret 的脚本：只留本机/Drive，绝不进 Git/GitHub
+scripts/auto-import-with-sdk.py
+scripts/auto-import-to-feishu.py
+scripts/auto-import-to-feishu.ps1

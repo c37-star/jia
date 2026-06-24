@@ -1,0 +1,21 @@
+{
+  "note": "精简版字段映射（cn=飞书显示名, key=JSON键）。cn 必须与飞书多维表格实际列名完全一致。",
+  "fields": [
+    { "cn": "公司名",       "key": "companyName" },
+    { "cn": "客户类型",     "key": "customerType" },
+    { "cn": "匹配度",       "key": "matchScore" },
+    { "cn": "国家",         "key": "country" },
+    { "cn": "城市",         "key": "city" },
+    { "cn": "公司规模",     "key": "companySize" },
+    { "cn": "联系人",       "key": "contactsCard" },
+    { "cn": "邮箱",         "key": "email" },
+    { "cn": "WhatsApp",     "key": "whatsapp" },
+    { "cn": "主采设备类型", "key": "equipmentLabel" },
+    { "cn": "市场覆盖",     "key": "marketCoverage" },
+    { "cn": "行业地位",     "key": "industryStanding" },
+    { "cn": "跟进状态",     "key": "followUpStatus" },
+    { "cn": "官网",         "key": "website" },
+    { "cn": "来源URL",      "key": "sourceUrl" },
+    { "cn": "备注",         "key": "notes" }
+  ]
+}

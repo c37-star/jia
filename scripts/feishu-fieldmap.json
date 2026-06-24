@@ -1,0 +1,25 @@
+{
+  "note": "飞书多维表格字段映射（方案 A - 按联系信息分组）",
+  "fields": [
+    { "cn": "公司名",        "key": "companyName" },
+    { "cn": "客户类型",      "key": "customerType" },
+    { "cn": "国家",          "key": "country" },
+    { "cn": "城市",          "key": "city" },
+    { "cn": "官网",          "key": "website" },
+    { "cn": "邮箱",          "key": "email" },
+    { "cn": "邮箱类型",      "key": "emailType" },
+    { "cn": "WhatsApp",      "key": "whatsapp" },
+    { "cn": "联系人",        "key": "contactName" },
+    { "cn": "职务",          "key": "contactTitle" },
+    { "cn": "主营产品",      "key": "mainProducts" },
+    { "cn": "电压等级",      "key": "equipmentVoltageLevel" },
+    { "cn": "主采设备类型",  "key": "equipmentTypeGuess" },
+    { "cn": "公司规模",      "key": "companySize" },
+    { "cn": "市场覆盖",      "key": "marketCoverage" },
+    { "cn": "行业地位",      "key": "industryStanding" },
+    { "cn": "匹配度",        "key": "matchScore" },
+    { "cn": "跟进状态",      "key": "followUpStatus" },
+    { "cn": "来源URL",       "key": "sourceUrl" },
+    { "cn": "备注",          "key": "notes" }
+  ]
+}

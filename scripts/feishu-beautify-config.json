@@ -1,0 +1,11 @@
+{
+  "note": "字段美化配置：把文本字段转成带颜色的单选/数字/日期。options 为固定可选项；deriveFromData=true 则从现有数据自动取值。",
+  "singleSelect": [
+    { "cn": "匹配度",   "options": ["A", "B", "C"] },
+    { "cn": "客户类型", "deriveFromData": true },
+    { "cn": "国家",     "deriveFromData": true },
+    { "cn": "跟进状态", "options": ["未跟进", "已起草", "已发开发信", "已回复", "报价中", "成交", "搁置"] }
+  ],
+  "number": ["跟进次数"],
+  "date": ["发现日期"]
+}

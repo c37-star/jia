@@ -306,25 +306,23 @@ const KW = {
 }
 
 function langsFor(c) { return REGION_LANG[c] || DEFAULT_LANG }
-function buildQueries(country, ct) {
-  const out = []
-  for (const lang of langsFor(country)) {
-    const k = KW[lang] || KW.en
-    const c = nameFor(country, lang)
-    out.push(`${c} ${k.core} ${k[ct]}`)
-    out.push(`${c} ${k[ct]} ${k.core} company list`)
-  }
-  return out
-}
 function buildTasks(a) {
   const tasks = []
   for (const country of a.countries) for (const ct of a.customerTypes) {
-    tasks.push({ country, customerType: ct, langs: langsFor(country), queries: buildQueries(country, ct) })
+    const langs = langsFor(country)
+    const langTasks = langs.map(lang => {
+      const k = KW[lang] || KW.en
+      const c = nameFor(country, lang)
+      return { lang, queries: [`${c} ${k.core} ${k[ct]}`, `${c} ${k[ct]} ${k.core} company list`] }
+    })
+    tasks.push({ country, customerType: ct, langs, langTasks })
   }
   return tasks
 }
 function domainOf(u) { if (!u) return ''; const m = String(u).toLowerCase().match(/^(?:https?:\/\/)?(?:www\.)?([^\/]+)/); return m ? m[1] : '' }
-function normName(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9Ѐ-ӿ؀-ۿ]/g, '') }
+// 保留 Latin / Cyrillic / Arabic / Thai / CJK / Hangul / Devanagari 等主要字符集
+// 去除标点、空格、连字符，用于公司名去重（没有官网域名时的回退 key）
+function normName(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9Ѐ-ӿ؀-ۿ฀-๿一-鿿가-힯ऀ-ॿ]/g, '') }
 function dedupeKey(x) { return domainOf(x.website) || normName(x.companyName) }
 function dedupe(list) { const seen = new Set(), out = []; for (const x of list) { const k = dedupeKey(x); if (k && !seen.has(k)) { seen.add(k); out.push(x) } } return out }
 
@@ -390,11 +388,19 @@ let A = {}
 try { if (typeof args === 'string') A = JSON.parse(args); else if (args && typeof args === 'object') A = args } catch (e) { A = {} }
 const countries = Array.isArray(A.countries) ? A.countries : []
 const customerTypes = Array.isArray(A.customerTypes) ? A.customerTypes : []
-const perCountryPerType = A.perCountryPerType || 8
-// 跨批次去重：上一批已入库的公司域名，发现阶段后过滤掉，避免重复采集
-const excludeDomains = new Set(
+// 注意：perCountryPerType 是每个语言 agent 的目标数，不是每个(国家×类型)任务的总数。
+// 双语国家（如摩洛哥 fr+ar+en）最多发现 3×perCountryPerType 家候选后再去重。
+const perCountryPerType = Math.min(A.perCountryPerType || 8, 20)
+// maxDeepResearch：单次 run 进入 Stage A-D 深度采集的公司数上限，防止超大批次失控
+const maxDeepResearch = A.maxDeepResearch || 200
+
+// batchKeys：跨批次已入库域名（excludeDomains 传入），用于区分两类去重计数
+// seen：运行时工作集，初始含 batchKeys，发现阶段持续写入本次新发现公司
+const batchKeys = new Set(
   Array.isArray(A.excludeDomains) ? A.excludeDomains.map(d => String(d).toLowerCase()) : []
 )
+const seen = new Set(batchKeys)
+
 if (!countries.length || !customerTypes.length) return { error: 'args.countries 或 args.customerTypes 为空', receivedArgs: (typeof args !== 'undefined' ? args : null) }
 
 phase('搜索规划')
@@ -402,208 +408,243 @@ const tasks = buildTasks({ countries, customerTypes })
 log(`规划 ${tasks.length} 个搜索任务（${countries.length} 国 × ${customerTypes.length} 类）`)
 if (A.dryRun) return { tasks }
 
-// ── 阶段2：并行发现 ──────────────────────────────────────────────────────────
-phase('并行发现')
 const GUARD = '【禁止编造】只列出通过真实联网搜索确认存在的公司；不得编造公司名或网址；不确定就不列。'
-const perTask = await parallel(tasks.map(t => () =>
-  agent(
-    `你是外贸线索调研员。用 ${t.langs.join('、')} 语言在公开网络查找【${t.country}】的【${CUSTOMER_TYPE_DESC[t.customerType]}】，目标约 ${perCountryPerType} 家，且与变压器/输配电/电气设备相关。\n` +
+let skippedBatch = 0   // 跨批次去重：excludeDomains 预填的已入库公司
+let skippedInRun = 0   // 运行时去重：本次 run 内跨任务发现的重复公司
+
+// ── 阶段2-5：全流水线，消除 parallel() 屏障 ──────────────────────────────────
+// 原结构：parallel(全量发现) ——等所有任务完成——> pipeline(筛查) -> pipeline(深度采集)
+//         最快完成的任务结果要等最慢任务才能进入筛查
+// 新结构：pipeline(tasks, 发现, 筛查, 深度采集)
+//         每个任务一旦完成发现就立即进入筛查，筛查完就立即进入深度采集
+//         Task A 可能已在 Stage C 打分，Task B 还在发现阶段
+// ─────────────────────────────────────────────────────────────────────────────
+phase('并行发现')
+const taskLeads = await pipeline(
+  tasks,
+
+  // ── Stage 1: 发现（每语言一个 agent，并行执行）────────────────────────────
+  (t) => parallel(t.langTasks.map(lt => () => agent(
+    `你是外贸线索调研员。用【${lt.lang}】语言在公开网络查找【${nameFor(t.country, lt.lang)}】的【${CUSTOMER_TYPE_DESC[t.customerType]}】，目标约 ${perCountryPerType} 家，且与变压器/输配电/电气设备相关。\n` +
     `搜索渠道（全部尝试）：\n` +
-    `• 谷歌/必应搜索引擎（主力）：${t.queries.join(' | ')}\n` +
+    `• 谷歌/必应搜索引擎（主力）：${lt.queries.join(' | ')}\n` +
     `• B2B 平台：site:kompass.com OR site:europages.com OR site:dnb.com（搜公司名+国家+行业）\n` +
     `• 行业目录：GlobalSpec、ThomasNet、EngineeringClicks 等\n` +
     `• 谷歌地图商户（搜索当地电气设备公司）\n` +
     `• 当地商会/行业协会成员名录\n` +
     `必须真正调用联网搜索与网页读取。${GUARD}\n` +
     `每家给：公司名、城市、官网URL、信息来源URL。返回 JSON。`,
-    { label: `发现:${t.country}/${t.customerType}`, phase: '并行发现', schema: CANDIDATE_SCHEMA, agentType: 'Explore', model: 'sonnet' }
+    { label: `发现:${t.country}/${t.customerType}/${lt.lang}`, phase: '并行发现', schema: CANDIDATE_SCHEMA, agentType: 'Explore', model: 'sonnet' }
   ).then(r => (r?.candidates || []).map(c => ({ ...c, country: t.country, customerType: t.customerType })))
-)).then(a => a.filter(Boolean).flat())
-const deduped = dedupe(perTask)
-// 过滤掉已入库公司（跨批次去重，excludeDomains 由外部循环脚本传入）
-const cands = excludeDomains.size > 0
-  ? deduped.filter(c => {
-      const d = domainOf(c.website)
-      return !d || !excludeDomains.has(d)
-    })
-  : deduped
-const skippedCount = deduped.length - cands.length
-log(`候选 ${cands.length} 家（本批去重后），跳过已入库 ${skippedCount} 家`)
-
-// ── 阶段3：快速筛查（全量，轻量单次核查）──────────────────────────────────
-// 目的：淘汰明显竞品和无关公司，同时采集基础背景，避免在淘汰公司上浪费深度采集资源
-phase('快速筛查')
-const screenResults = await pipeline(cands,
-  (cand) => agent(
-    `快速核查公司【${cand.companyName}】（${cand.country}），官网：${cand.website}\n\n` +
-    `【查找渠道，按序执行】\n` +
-    `① 打开官网首页 + About/Products 页（必须执行）\n` +
-    `② 谷歌搜：「${cand.companyName} ${cand.country} company profile」\n` +
-    `③ LinkedIn 公司主页（快速扫描简介）\n\n` +
-    `【判断规则，二选一】\n` +
-    `A. 是否是本地变压器/开关柜/成套输配电设备制造商（自己生产，非采购方）？\n` +
-    `   官网含"we manufacture/produce/our factory"、自有品牌型号、工厂照片，\n` +
-    `   或 LinkedIn/谷歌搜索结果中被定性为制造商\n` +
-    `   → isCompetitor=true，competitorEvidence 注明来源（如"官网Products页列出自有变压器型号XXX"）\n` +
-    `B. 是否完全与电气设备无关（如纯食品/纺织/IT/金融，主营业务无任何电气相关）？\n` +
-    `   → isIrrelevant=true\n` +
-    `C. 其他（不确定、可能相关、需进一步研究）→ isCompetitor=false，isIrrelevant=false\n\n` +
-    `同时采集基础信息（后续深度阶段直接复用）：\n` +
-    `- city（城市，中文）\n` +
-    `- companySize（大/中/小/员工数，拿不到留空）\n` +
-    `- mainProducts（主营，中文，简短）\n` +
-    `- marketCoverage（市场覆盖地区，简短，推断可接受）\n` +
-    `- industryStanding（行业地位，简短，推断可接受）\n` +
-    `- customerType（电力EPC / 电气承包商 / 光伏新能源项目方 / 当地电气设备经销商 / 电力公司 / 本地制造商-竞品 / 其他）\n` +
-    `- notes（备注；官网无法访问则注明；若判竞品必须说明判断来源）\n\n` +
-    `【判断原则】不确定时选 C（isCompetitor=false），宁漏勿错，深度阶段再最终确认。\n` +
-    `【禁止编造】所有判断必须来自真实打开的页面或搜索结果。返回 JSON。`,
-    { label: `筛查:${cand.companyName.substring(0, 25)}`, phase: '快速筛查', schema: SCREEN_SCHEMA, agentType: 'Explore', model: 'sonnet' }
-  ).then(r => r ? { ...cand, ...r } : { ...cand, isCompetitor: false, isIrrelevant: false })
-)
-
-// 分流：初筛淘汰（直接标 C）vs 进入深度采集
-const worthy = screenResults.filter(r => r && !r.isCompetitor && !r.isIrrelevant)
-const screenRejected = screenResults
-  .filter(r => r && (r.isCompetitor || r.isIrrelevant))
-  .map(r => ({
-    companyName: r.companyName, customerType: r.customerType || '',
-    matchScore: 'C',
-    matchReason: r.isCompetitor
-      ? `初筛确认为本地制造商/竞品（${r.competitorEvidence || '见notes'}）`
-      : '初筛确认与电气设备无关',
-    country: r.country, city: r.city || '', companySize: r.companySize || '',
-    website: r.website || '',
-    contactsCard: '', email: '', whatsapp: '',
-    mainProducts: r.mainProducts || '', equipmentLabel: r.isCompetitor ? '竞品-不适用' : '其他',
-    marketCoverage: r.marketCoverage || '', industryStanding: r.industryStanding || '',
-    sourceUrl: r.sourceUrl || '', notes: r.notes || '',
-    followUpStatus: '不跟进', followUpCount: '0',
-  }))
-log(`初筛：${worthy.length}/${cands.length} 家进入深度采集，淘汰 ${screenRejected.length} 家`)
-
-// ── 阶段4+5：采购数据 → 标签合成 → 验证打分（仅对筛查通过的公司）────────────
-const deepLeads = await pipeline(
-  worthy,
-
-  // ── Stage A：采购数据查找（多渠道，专找电压等级和项目案例）────────────────
-  (rec) => {
-    if (!rec) return null
-    const name = rec.companyName
-    return agent(
-      `你是外贸采购数据研究员。专门查找【${name}】（${rec.country}）实际采购或销售的变压器/电气设备参数。官网：${rec.website}\n\n` +
-      `【查找渠道，全部尝试】\n` +
-      `① 官网 Projects / Case Studies / 项目案例 / References 页面 → 找项目中出现的设备电压等级\n` +
-      `② 官网 Products / Specifications / Catalog 页面 → 找产品规格参数列表中的电压等级\n` +
-      `③ 谷歌搜：「${name} transformer kV」、「${name} substation project」、「${name} power transformer specification」、「${name} 变压器」\n` +
-      `④ 行业新闻/媒体报道：谷歌搜「${name} project news」、「${name} contract award」、「${name} power project」\n` +
-      `⑤ 招标公告/政府采购文件：谷歌搜「${name} tender」、「${name} procurement notice」\n` +
-      `⑥ 贸易数据平台（ImportGenius / Panjiva 免费摘要）：搜该公司进出口记录中的变压器型号\n` +
-      `⑦ 行业协会/展会资料：搜该公司参展/发布的产品手册\n\n` +
-      `【返回规则】\n` +
-      `- equipmentVoltageLevel：找到则填具体等级，如"110kV"、"35kV, 10kV"；多个用逗号分隔；未找到则留空\n` +
-      `- procurementEvidence：简述证据（项目名、页面URL或媒体来源）；未找到填"未找到具体采购记录"\n` +
-      `- notes：补充说明\n` +
-      `【禁止编造】只写实际找到的数据，找不到就留空，不要推断。返回 JSON。`,
-      { label: `采购:${name.substring(0, 30)}`, phase: '深度采集', schema: EQUIPMENT_SCHEMA, agentType: 'Explore', model: 'sonnet' }
-    ).then(eq => {
-      if (!eq) return rec
-      return {
-        ...rec,
-        equipmentVoltageLevel: eq.equipmentVoltageLevel || '',
-        procurementEvidence: eq.procurementEvidence || '',
-        notes: [rec.notes, eq.notes].filter(Boolean).join('\n').trim(),
+  )).then(arrays => {
+    const combined = arrays.filter(Boolean).flat()
+    const fresh = []
+    for (const c of combined) {
+      const k = dedupeKey(c)
+      if (k && seen.has(k)) {
+        if (batchKeys.has(k)) { skippedBatch++ } else { skippedInRun++ }
+        continue
       }
-    })
-  },
-
-  // ── Stage B（JS）：设备标签合成，不消耗 token ──────────────────────────────
-  // 找到具体电压等级 → 直接使用；未找到 → 标记"其他"并提示人工核查
-  // 不根据客户类型推断电压等级：EPC/经销商均可能涉及任何电压等级，无数据就不猜
-  (rec) => {
-    if (!rec) return null
-    if (rec.equipmentVoltageLevel && rec.equipmentVoltageLevel.trim()) {
-      rec.equipmentLabel = rec.equipmentVoltageLevel.trim()
-    } else {
-      rec.equipmentLabel = '其他'
-      rec.notes = (rec.notes ? rec.notes + '\n' : '') + '⚠️ 未找到具体设备采购数据，equipmentLabel 需人工核查'
+      if (k) seen.add(k)
+      fresh.push(c)
     }
-    return rec
+    log(`${t.country}/${t.customerType}: ${t.langs.length} 语言并行，发现 ${combined.length} 家，去重后 ${fresh.length} 家进入筛查`)
+    return fresh
+  }),
+
+  // ── Stage 2: 快速筛查 ────────────────────────────────────────────────────
+  // 接收本任务的 fresh 候选列表，并行筛查后分流为 { worthy, rejected }
+  (freshCandidates) => {
+    if (!freshCandidates || !freshCandidates.length) return { worthy: [], rejected: [] }
+    return parallel(freshCandidates.map(cand => () => agent(
+      `快速核查公司【${cand.companyName}】（${cand.country}），官网：${cand.website}\n\n` +
+      `【查找渠道，按序执行】\n` +
+      `① 打开官网首页 + About/Products 页（必须执行）\n` +
+      `② 谷歌搜：「${cand.companyName} ${cand.country} company profile」\n` +
+      `③ LinkedIn 公司主页（快速扫描简介）\n\n` +
+      `【判断规则，二选一】\n` +
+      `A. 是否是本地变压器制造商（自行生产变压器，非采购方）？\n` +
+      `   判断依据：官网含"we manufacture transformers/power transformers"、自有品牌变压器型号、变压器生产线/车间照片，\n` +
+      `   或 LinkedIn/谷歌搜索结果中被定性为变压器制造商。\n` +
+      `   ⚠️ 注意：只生产开关柜/成套设备但不生产变压器的公司，不算竞品（isCompetitor=false），\n` +
+      `   因为其客户仍有变压器采购需求，可作为潜在客户开发。\n` +
+      `   → isCompetitor=true，competitorEvidence 注明来源（如"官网Products页列出自有变压器型号XXX"）\n` +
+      `B. 是否完全与电气设备无关（如纯食品/纺织/IT/金融，主营业务无任何电气相关）？\n` +
+      `   → isIrrelevant=true\n` +
+      `C. 其他（不确定、可能相关、需进一步研究）→ isCompetitor=false，isIrrelevant=false\n\n` +
+      `同时采集基础信息（后续深度阶段直接复用）：\n` +
+      `- city（城市，中文）\n` +
+      `- companySize（大/中/小/员工数，拿不到留空）\n` +
+      `- mainProducts（主营，中文，简短）\n` +
+      `- marketCoverage（市场覆盖地区，简短，推断可接受）\n` +
+      `- industryStanding（行业地位，简短，推断可接受）\n` +
+      `- customerType（电力EPC / 电气承包商 / 光伏新能源项目方 / 当地电气设备经销商 / 电力公司 / 本地变压器制造商-竞品 / 其他）\n` +
+      `- notes（备注；官网无法访问则注明；若判竞品必须说明判断来源）\n\n` +
+      `【判断原则】不确定时选 C（isCompetitor=false），宁漏勿错，深度阶段再最终确认。\n` +
+      `【禁止编造】所有判断必须来自真实打开的页面或搜索结果。返回 JSON。`,
+      { label: `筛查:${cand.companyName.substring(0, 25)}`, phase: '快速筛查', schema: SCREEN_SCHEMA, agentType: 'Explore', model: 'sonnet' }
+    ).then(r => r ? { ...cand, ...r } : { ...cand, isCompetitor: false, isIrrelevant: false })))
+    .then(results => ({
+      worthy: results.filter(r => r && !r.isCompetitor && !r.isIrrelevant),
+      rejected: results
+        .filter(r => r && (r.isCompetitor || r.isIrrelevant))
+        .map(r => ({
+          companyName: r.companyName, customerType: r.customerType || '',
+          matchScore: 'C',
+          matchReason: r.isCompetitor
+            ? `初筛确认为本地制造商/竞品（${r.competitorEvidence || '见notes'}）`
+            : '初筛确认与电气设备无关',
+          country: r.country, city: r.city || '', companySize: r.companySize || '',
+          website: r.website || '', contactsCard: '', email: '', whatsapp: '',
+          mainProducts: r.mainProducts || '', equipmentLabel: r.isCompetitor ? '竞品-不适用' : '其他',
+          marketCoverage: r.marketCoverage || '', industryStanding: r.industryStanding || '',
+          sourceUrl: r.sourceUrl || '', notes: r.notes || '',
+          followUpStatus: '不跟进', followUpCount: '0',
+        }))
+    }))
   },
 
-  // ── Stage C：竞品最终确认 + 评分（专注打分，不碰联系方式）────────────────
-  (rec) => {
-    if (!rec) return null
-    const name = rec.companyName
-    const { isCompetitor, isIrrelevant, competitorEvidence, langs, queries,
-            equipmentVoltageLevel, procurementEvidence, ...displayRec } = rec
+  // ── Stage 3: 深度采集（A→B→C→D），仅对 worthy 执行 ──────────────────────
+  ({ worthy, rejected }) => {
+    if (!worthy || !worthy.length) return rejected || []
+    // 单次 run 全局深度采集上限：超出部分降为 B 级占位，避免 agent 数失控
+    const cap = maxDeepResearch
+    const overCap = worthy.length > cap ? worthy.slice(cap).map(r => ({
+      ...r, matchScore: 'B', matchReason: '已超出本批深度采集上限，待下批处理',
+      followUpStatus: '未跟进', followUpCount: '0', contactsCard: '', email: '', whatsapp: '',
+    })) : []
+    const toProcess = worthy.length > cap ? worthy.slice(0, cap) : worthy
+    return pipeline(
+      toProcess,
 
-    return agent(
-      `【竞品验证 + 评分】目标公司资料：${JSON.stringify(displayRec)}\n\n` +
-      `背景：科润智控是中国变压器/输配电设备出口商，目标是找会采购/进口/经销我方产品的海外买家。\n\n` +
-      `═══ 第一步：竞品最终确认 ═══\n` +
-      `此公司已通过初筛，需做最终确认。主动搜索以下渠道（不能只靠已有 notes）：\n` +
-      `• 谷歌：「${name} transformer manufacturer」「${name} factory」「${name} production line」\n` +
-      `• Kompass / Europages / D&B：该公司行业分类\n` +
-      `• LinkedIn：公司简介是否自称制造商\n` +
-      `• 行业媒体：搜该公司名，看报道如何定位其角色\n` +
-      `• 官网/notes（参考，不作唯一依据）\n` +
-      `两条及以上渠道指向制造商 → matchScore="C"，matchReason 注明来源\n\n` +
-      `═══ 第二步：评分 ═══\n` +
-      `（竞品确认触发则直接 C，否则按以下标准）\n` +
-      `A = 明确采购/经销变压器/输配电设备 + 有具体电压等级或项目案例（非推断）\n` +
-      `B = 业务相关但缺具体设备数据，或背景信息不完整\n` +
-      `C = 边缘相关、与电气设备完全无关、或竞品确认触发\n\n` +
-      `matchReason：一句中文说明评分理由（如"南非中型EPC商，有35kV变电站项目案例"）\n` +
-      `只返回 matchScore 和 matchReason，其他字段不需要。`,
-      { label: `打分:${name.substring(0, 30)}`, phase: '验证打分', schema: SCORE_SCHEMA, agentType: 'Explore', model: 'sonnet' }
-    ).then(r => r
-      ? { ...displayRec, matchScore: r.matchScore, matchReason: r.matchReason, followUpStatus: '未跟进', followUpCount: '0' }
-      : { ...displayRec, matchScore: 'C', matchReason: '打分 agent 返回空，降级处理', followUpStatus: '未跟进', followUpCount: '0' }
-    )
-  },
+      // Stage A: 采购数据查找（多渠道，专找电压等级和项目案例）
+      (rec) => {
+        if (!rec) return null
+        const name = rec.companyName
+        return agent(
+          `你是外贸采购数据研究员。专门查找【${name}】（${rec.country}）实际采购或销售的变压器/电气设备参数。官网：${rec.website}\n\n` +
+          `【查找渠道，全部尝试】\n` +
+          `① 官网 Projects / Case Studies / 项目案例 / References 页面 → 找项目中出现的设备电压等级\n` +
+          `② 官网 Products / Specifications / Catalog 页面 → 找产品规格参数列表中的电压等级\n` +
+          `③ 谷歌搜：「${name} transformer kV」、「${name} substation project」、「${name} power transformer specification」、「${name} 变压器」\n` +
+          `④ 行业新闻/媒体报道：谷歌搜「${name} project news」、「${name} contract award」、「${name} power project」\n` +
+          `⑤ 招标公告/政府采购文件：谷歌搜「${name} tender」、「${name} procurement notice」\n` +
+          `⑥ 贸易数据平台（ImportGenius / Panjiva 免费摘要）：搜该公司进出口记录中的变压器型号\n` +
+          `⑦ 行业协会/展会资料：搜该公司参展/发布的产品手册\n\n` +
+          `【返回规则】\n` +
+          `- equipmentVoltageLevel：找到则填具体等级，如"110kV"、"35kV, 10kV"；多个用逗号分隔；未找到则留空\n` +
+          `- procurementEvidence：简述证据（项目名、页面URL或媒体来源）；未找到填"未找到具体采购记录"\n` +
+          `- notes：补充说明\n` +
+          `【禁止编造】只写实际找到的数据，找不到就留空，不要推断。返回 JSON。`,
+          { label: `采购:${name.substring(0, 30)}`, phase: '深度采集', schema: EQUIPMENT_SCHEMA, agentType: 'Explore', model: 'sonnet' }
+        ).then(eq => {
+          if (!eq) return rec
+          // 若 procurementEvidence 含 URL 且原 sourceUrl 为空，用该 URL 补充
+          const evidenceUrl = (eq.procurementEvidence || '').match(/https?:\/\/[^\s,）)】]+/)
+          const sourceUrl = rec.sourceUrl || (evidenceUrl ? evidenceUrl[0] : '')
+          return {
+            ...rec,
+            equipmentVoltageLevel: eq.equipmentVoltageLevel || '',
+            procurementEvidence: eq.procurementEvidence || '',
+            notes: [rec.notes, eq.notes].filter(Boolean).join('\n').trim(),
+            sourceUrl,
+          }
+        })
+      },
 
-  // ── Stage D：联系方式采集（C 级在 JS 里直接跳过，零 token 消耗）─────────
-  (rec) => {
-    if (!rec) return null
-    if (rec.matchScore === 'C') return { ...rec, contactsCard: '', email: '', whatsapp: '' }
+      // Stage B（JS）: 设备标签合成，零 token
+      (rec) => {
+        if (!rec) return null
+        if (rec.equipmentVoltageLevel && rec.equipmentVoltageLevel.trim()) {
+          return { ...rec, equipmentLabel: rec.equipmentVoltageLevel.trim() }
+        }
+        return {
+          ...rec,
+          equipmentLabel: '其他',
+          notes: (rec.notes ? rec.notes + '\n' : '') + '⚠️ 未找到具体设备采购数据，equipmentLabel 需人工核查',
+        }
+      },
 
-    const name = rec.companyName
-    return agent(
-      `【联系方式查找】目标公司：${name}（${rec.country}），官网：${rec.website || '未知'}\n` +
-      `评分：${rec.matchScore}，主营：${rec.mainProducts || '未知'}\n\n` +
-      `请专注查找决策人或采购相关联系方式，全力挖掘以下渠道：\n` +
-      `① 官网 Contact / Team / About 页 → CEO / Owner / GM / 采购总监 / Project Manager 的姓名、邮箱、WhatsApp\n` +
-      `② LinkedIn → 公司主页 → 管理层/采购人员联系方式\n` +
-      `③ 谷歌搜：「${name} CEO email」「${name} procurement manager contact」「${name} whatsapp」\n` +
-      `④ Kompass / Europages → 企业档案主联系人\n` +
-      `⑤ ZoomInfo / RocketReach 免费公开页面\n\n` +
-      `返回格式：\n` +
-      `- contactsCard：每个联系人一行「姓名 | 职务 | email | whatsapp」；通用邮箱用「通用 | - | info@xxx.com | -」；无则留空\n` +
-      `- email：最优先邮箱（个人 > 部门 > 通用），无则留空\n` +
-      `- whatsapp：找到的号码，无则留空\n` +
-      `- notes：补充说明（可留空）\n` +
-      `【禁止编造】邮箱和号码必须来自真实打开的页面，不确定就留空。`,
-      { label: `联系:${name.substring(0, 30)}`, phase: '验证打分', schema: CONTACT_SCHEMA, agentType: 'Explore' }
-    ).then(r => r
-      ? { ...rec, contactsCard: r.contactsCard || '', email: r.email || '', whatsapp: r.whatsapp || '',
-          notes: [rec.notes, r.notes].filter(Boolean).join('\n').trim() }
-      : { ...rec, contactsCard: '', email: '', whatsapp: '' }
-    )
+      // Stage C: 竞品最终确认 + 评分
+      (rec) => {
+        if (!rec) return null
+        const name = rec.companyName
+        const { isCompetitor, isIrrelevant, competitorEvidence,
+                equipmentVoltageLevel, ...displayRec } = rec
+
+        return agent(
+          `【竞品验证 + 评分】目标公司资料：${JSON.stringify(displayRec)}\n\n` +
+          `背景：科润智控是中国变压器/输配电设备出口商，目标是找会采购/进口/经销我方产品的海外买家。\n\n` +
+          `═══ 第一步：竞品最终确认 ═══\n` +
+          `判断标准：该公司是否自行生产变压器（transformer）。只生产开关柜/成套设备但不造变压器的公司不算竞品。\n` +
+          `主动搜索以下渠道（不能只靠已有 notes）：\n` +
+          `• 谷歌：「${name} transformer manufacturer」「${name} power transformer production」「${name} transformer factory」\n` +
+          `• Kompass / Europages / D&B：行业分类是否含"transformer manufacturer"\n` +
+          `• LinkedIn：公司简介是否自称变压器制造商\n` +
+          `• 官网/notes（参考，不作唯一依据）\n` +
+          `两条及以上渠道确认自产变压器 → matchScore="C"，matchReason 注明来源\n` +
+          `（如仅确认生产开关柜/MCC/配电板，不构成竞品，继续第二步评分）\n\n` +
+          `═══ 第二步：评分 ═══\n` +
+          `（竞品确认触发则直接 C，否则按以下标准）\n` +
+          `A = 明确采购/经销变压器/输配电设备 + 有具体电压等级或项目案例（非推断）\n` +
+          `B = 业务相关但缺具体设备数据，或背景信息不完整\n` +
+          `C = 边缘相关、与电气设备完全无关、或竞品确认触发\n\n` +
+          `matchReason：一句中文说明评分理由（如"南非中型EPC商，有35kV变电站项目案例"）\n` +
+          `只返回 matchScore 和 matchReason，其他字段不需要。`,
+          { label: `打分:${name.substring(0, 30)}`, phase: '验证打分', schema: SCORE_SCHEMA, agentType: 'Explore', model: 'sonnet' }
+        ).then(r => r
+          ? { ...displayRec, matchScore: r.matchScore, matchReason: r.matchReason, followUpStatus: '未跟进', followUpCount: '0' }
+          : { ...displayRec, matchScore: 'C', matchReason: '打分 agent 返回空，降级处理', followUpStatus: '未跟进', followUpCount: '0' }
+        )
+      },
+
+      // Stage D: 联系方式采集（C 级在 JS 里跳过，零 token）
+      (rec) => {
+        if (!rec) return null
+        if (rec.matchScore === 'C') return { ...rec, contactsCard: '', email: '', whatsapp: '' }
+
+        const name = rec.companyName
+        return agent(
+          `【联系方式查找】目标公司：${name}（${rec.country}），官网：${rec.website || '未知'}\n` +
+          `评分：${rec.matchScore}，主营：${rec.mainProducts || '未知'}\n\n` +
+          `请专注查找决策人或采购相关联系方式，全力挖掘以下渠道：\n` +
+          `① 官网 Contact / Team / About 页 → CEO / Owner / GM / 采购总监 / Project Manager 的姓名、邮箱、WhatsApp\n` +
+          `② LinkedIn → 公司主页 → 管理层/采购人员联系方式\n` +
+          `③ 谷歌搜：「${name} CEO email」「${name} procurement manager contact」「${name} whatsapp」\n` +
+          `④ Kompass / Europages → 企业档案主联系人\n` +
+          `⑤ ZoomInfo / RocketReach 免费公开页面\n\n` +
+          `返回格式：\n` +
+          `- contactsCard：每个联系人一行「姓名 | 职务 | email | whatsapp」；通用邮箱用「通用 | - | info@xxx.com | -」；无则留空\n` +
+          `- email：最优先邮箱（个人 > 部门 > 通用），无则留空\n` +
+          `- whatsapp：找到的号码，无则留空\n` +
+          `- notes：补充说明（可留空）\n` +
+          `【禁止编造】邮箱和号码必须来自真实打开的页面，不确定就留空。`,
+          { label: `联系:${name.substring(0, 30)}`, phase: '验证打分', schema: CONTACT_SCHEMA, agentType: 'Explore', model: 'sonnet' }
+        ).then(r => r
+          ? { ...rec, contactsCard: r.contactsCard || '', email: r.email || '', whatsapp: r.whatsapp || '',
+              notes: [rec.notes, r.notes].filter(Boolean).join('\n').trim() }
+          : { ...rec, contactsCard: '', email: '', whatsapp: '' }
+        )
+      }
+    ).then(deep => [...(rejected || []), ...overCap, ...deep.filter(Boolean)])
   }
 )
 
-const finalLeads = [...screenRejected, ...deepLeads.filter(Boolean)]
+const finalLeads = taskLeads.filter(Boolean).flat()
 const stats = {
   countries, customerTypes,
   found: finalLeads.length,
-  skippedExcluded: skippedCount,
-  screenRejected: screenRejected.length,
-  deepResearched: deepLeads.filter(Boolean).length,
+  skippedBatch: skippedBatch,
+  skippedInRun: skippedInRun,
+  screenRejected: finalLeads.filter(l => l.followUpStatus === '不跟进').length,
+  deepResearched: finalLeads.filter(l => l.followUpStatus !== '不跟进').length,
   withWhatsapp: finalLeads.filter(l => l.whatsapp && l.whatsapp.trim()).length,
   withPersonalEmail: finalLeads.filter(l => {
     const e = (l.email || '').toLowerCase()
-    return e && !['info@', 'contact@', 'sales@', 'admin@', 'support@'].some(p => e.startsWith(p))
+    const GENERIC = ['info@','contact@','sales@','admin@','support@','office@',
+                     'purchase@','enquiry@','enquiries@','hello@','mail@','marketing@',
+                     'service@','general@','noreply@','no-reply@','webmaster@','hr@']
+    return e && !GENERIC.some(p => e.startsWith(p))
   }).length,
   withEmail: finalLeads.filter(l => l.email && l.email.trim()).length,
   withPreciseEquipment: finalLeads.filter(l => l.equipmentLabel && l.equipmentLabel !== '其他' && l.equipmentLabel !== '竞品-不适用' && !(l.notes || '').includes('推断值')).length,
@@ -611,5 +652,5 @@ const stats = {
   B: finalLeads.filter(l => l.matchScore === 'B').length,
   C: finalLeads.filter(l => l.matchScore === 'C').length,
 }
-log(`完成：${stats.found} 家 | 初筛淘汰=${stats.screenRejected} | 深度采集=${stats.deepResearched} | WhatsApp=${stats.withWhatsapp} | 个人邮箱=${stats.withPersonalEmail} | 精准设备标签=${stats.withPreciseEquipment} | A/B/C=${stats.A}/${stats.B}/${stats.C}`)
+log(`完成：${stats.found} 家 | 初筛淘汰=${stats.screenRejected} | 深度采集=${stats.deepResearched} | 跨批跳过=${stats.skippedBatch} | 本批内重复=${stats.skippedInRun} | WhatsApp=${stats.withWhatsapp} | 个人邮箱=${stats.withPersonalEmail} | 精准设备标签=${stats.withPreciseEquipment} | A/B/C=${stats.A}/${stats.B}/${stats.C}`)
 return { leads: finalLeads, stats }

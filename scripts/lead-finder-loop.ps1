@@ -287,8 +287,8 @@ $RunFile
         $VerifyInputFile  = "$OutputDir\verify-input-$Timestamp.json"
         $VerifyOutputFile = "$OutputDir\verify-output-$Timestamp.json"
         try {
-            # 构建验证输入（id 用公司名，email 用已找到的邮箱）
-            ($toVerify | ForEach-Object { [pscustomobject]@{ id = $_.companyName; email = $_.email } }) |
+            # 构建验证输入（id 用邮箱本身，避免同名公司 key 碰撞）
+            ($toVerify | ForEach-Object { [pscustomobject]@{ id = $_.email; email = $_.email } }) |
                 ConvertTo-Json | Set-Content $VerifyInputFile -Encoding UTF8
 
             & $EmailVerifyScript -EmailsJson $VerifyInputFile -ResultJson $VerifyOutputFile
@@ -300,7 +300,7 @@ $RunFile
             }
             $vValid = 0; $vInvalid = 0; $vCatchAll = 0
             foreach ($lead in $converted) {
-                $status = $verifyMap[$lead.companyName]
+                $status = $verifyMap[$lead.email]
                 if (-not $status) { continue }
                 switch ($status) {
                     'valid'     { $vValid++;    $lead.notes = ($lead.notes, "✓ SMTP验证通过" -join "`n").Trim() }

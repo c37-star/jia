@@ -72,7 +72,8 @@ foreach($row in $new){
   foreach($w in $want){
     if($w.key -eq 'foundDate'){ $raw=$DateStr } else { $raw="$($row.($w.key))" }
     if($raw -eq ""){ continue }
-    $t=0; if($F[$w.cn]){ $t=[int]$F[$w.cn].type }
+    if(-not $F[$w.cn]){ continue }
+    $t=[int]$F[$w.cn].type
     if($t -eq 2){ if($raw -match '^\d+$'){ $fields[$w.cn]=[int]$raw } }
     elseif($t -eq 5){ if($raw -match '^\d{8}$'){ $y=[int]$raw.Substring(0,4);$mo=[int]$raw.Substring(4,2);$d=[int]$raw.Substring(6,2); $fields[$w.cn]=[DateTimeOffset]::new($y,$mo,$d,0,0,0,[TimeSpan]::Zero).ToUnixTimeMilliseconds() } }
     else{ $fields[$w.cn]=$raw }
